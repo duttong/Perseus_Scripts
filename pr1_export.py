@@ -67,6 +67,23 @@ class PRS_base:
     pr1_molecules = prs_molecules
 
     @staticmethod
+    def parse_when(text, end=False):
+        """A start or end time as a Timestamp, from YYMM, YYYYMMDD, YYYY-MM-DD or 'YYYY-MM-DD HH:MM[:SS]'.
+        An end is inclusive at the precision given: YYMM is through the month's last second, a date
+        through that day's, so 2609 ends at 2026-09-30 23:59:59."""
+        text = str(text).strip()
+        if re.fullmatch(r'\d{4}', text):
+            t = pd.to_datetime(text, format='%y%m')
+            return t + pd.offsets.MonthEnd(0) + pd.Timedelta(hours=23, minutes=59, seconds=59) if end else t
+        if re.fullmatch(r'\d{8}', text):
+            t = pd.to_datetime(text, format='%Y%m%d')
+        else:
+            t = pd.to_datetime(text)
+            if re.search(r'\d[ T]\d', text):          # a time was given: exact
+                return t
+        return t + pd.Timedelta(hours=23, minutes=59, seconds=59) if end else t
+
+    @staticmethod
     def convert_date_format(date_str):
         """
         Converts a date string from 'YYYYMMDD' or 'YYYYMMDD.HHMM' format to 'YYMM' format.
@@ -95,13 +112,18 @@ class PRS_GCwerks_Export(PRS_base):
     def __init__(self):
         super().__init__()
 
-    def export_gc_data(self, start_date, molecules, progress=None):
+    def export_gc_data(self, start_date, molecules, progress=None, end_date=None):
         """
         Calls the gcexport program for each molecule via the subprocess.Popen function. gcexport
         will extract data from gcwerks and send it to a .csv file.
 
-        start_date should be in the form YYMM
+        start_date should be in the form YYMM. end_date (optional, any form parse_when() takes,
+        inclusive) limits the export with gcexport -maxdate; without it the export runs to the
+        newest data.
         """
+        maxdate = ''
+        if end_date is not None:
+            maxdate = f"-maxdate {self.parse_when(end_date, end=True):%y%m%d.%H%M} "
         
         processes = []
         for molecule in molecules:
@@ -109,7 +131,7 @@ class PRS_GCwerks_Export(PRS_base):
                 filename = f"data_{molecule}.csv"
                 params = f"time runtype tank stdtank port psamp0 psamp tsamp T1 {molecule}.area {molecule}.ht {molecule}.rt {molecule}.w {molecule}.start_level {molecule}.end_level"
                 # params_extra = f"{params} {molecule}.skew {molecule}.rl.a {molecule}.rl.ht {molecule}.rl.report {molecule}.c.a {molecule}.c.ht {molecule}.c.report"
-                command = f"{self.gcexport_path} {self.gcwerks_dir} -csv -nonan -mindate {start_date} {params} > {self.export_dir}/{filename}"
+                command = f"{self.gcexport_path} {self.gcwerks_dir} -csv -nonan -mindate {start_date} {maxdate}{params} > {self.export_dir}/{filename}"
                 #subprocess.run(command, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
                 # Execute the command and redirect output to /dev/null
@@ -180,6 +202,9 @@ class PRS_GCwerks_Export(PRS_base):
         parser = argparse.ArgumentParser(description='Export Perseus data with specified start date.')
         parser.add_argument('start_date', type=str, nargs='?', default='2201',
                             help='Start date in the format YYMM (default: 2201)')
+        parser.add_argument('-e', '--end', type=str, default=None,
+                            help="Last time to export, inclusive: YYMM (through that month), YYYYMMDD, YYYY-MM-DD "
+                                 "or 'YYYY-MM-DD HH:MM'. Default: the newest data.")
         parser.add_argument('-m', '--molecules', type=str, default=default_molecules,
                             help='Comma-separated list of molecules. Add quotes around the list if spaces are used. Default all molecules.')
         parser.add_argument('--list', action='store_true', help='List all available molecule names.')
@@ -191,7 +216,7 @@ class PRS_GCwerks_Export(PRS_base):
 
         molecules = prs_export.parse_molecules(args.molecules)     # returns a list of molecules
         start_date = prs_export.verify_start_date(args.start_date)
-        prs_export.export_gc_data(start_date, molecules)
+        prs_export.export_gc_data(start_date, molecules, end_date=args.end)
 
 
 # Compatibility aliases: the executable/module name remains pr1_export.py.

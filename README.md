@@ -33,9 +33,22 @@ Export GCwerks data to CSV:
 ./pr1_export.py 2406        # all molecules from June 2024
 ./pr1_export.py 2406 -m "CFC11,CFC12,N2O"
 ./pr1_export.py --list      # list valid molecule names
+./pr1_export.py 2609 -e 2610                 # September and October 2026 only (gcexport -maxdate)
 ```
 
-Load CSVs into the HATS DB (see `pr1_gcwerks2db.py --help`).
+Load CSVs into the HATS DB (see `pr1_gcwerks2db.py --help`):
+
+```bash
+./pr1_gcwerks2db.py 2609                     # from September 2026 to the newest data
+./pr1_gcwerks2db.py 2609 -e 2610             # September and October 2026 only
+./pr1_gcwerks2db.py '2026-10-01 06:00' -e '2026-10-03 18:00' -x   # export and load an exact window
+```
+
+Dates are YYMM, YYYYMMDD, YYYY-MM-DD or 'YYYY-MM-DD HH:MM' (`PRS_base.parse_when`). An end is
+inclusive at the precision given: `2610` runs through 2026-10-31 23:59:59. Without `-e` both tools run
+to the newest data, and the loader drops a trailing unfinished chromatogram (no area or height); with an
+end it keeps every row in the range. itxbin's `prs_ingest.py` (the LOGOS Load page's PRS jobs) passes
+its range this way.
 
 GUI front-end (requires `$DISPLAY`):
 

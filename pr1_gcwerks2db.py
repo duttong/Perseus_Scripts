@@ -35,14 +35,18 @@ class PRS_db(pr1_export.PRS_base):
     def load_gcwerks(self, gas, start_date, stop_date='end'):
         """ Loads GCwerks data for a given gas and returns it as a DataFrame.
             The data files should be stored at self.gcwerks_results path.
-            Times should be in YYMM format.
+            Times are YYMM, YYYYMMDD, YYYY-MM-DD or 'YYYY-MM-DD HH:MM' (parse_when); stop_date is
+            inclusive at that precision (YYMM = through the month's last second), or 'end' for
+            everything to the newest data.
         """
         pr1_start_dt = pd.to_datetime(self.pr1_start_date)
-        start_dt = pd.to_datetime(start_date, format='%y%m')
-        if stop_date == 'end':
+        start_dt = self.parse_when(start_date)
+        open_end = stop_date in ('end', None)
+        if open_end:
             stop_dt = pd.to_datetime(datetime.today())
         else:
-            stop_dt = pd.to_datetime(stop_date, format='%y%m') + pd.offsets.MonthEnd(0)
+            # Before 2026-12 a YYMM stop was the last day at 00:00, which left out that day's analyses.
+            stop_dt = self.parse_when(stop_date, end=True)
 
         if start_dt < pr1_start_dt:
             print(f'Start date "{start_date}" selected was too early, using "{self.pr1_start_date}"')
@@ -65,7 +69,8 @@ class PRS_db(pr1_export.PRS_base):
         df.set_index('dt', inplace=True)
 
         # trim the dataframe to use start_date (start_dt is the datetime value)
-        if stop_date == 'end':
+        df = df.sort_index()
+        if open_end:
             df = df.loc[start_dt:]
         else:
             df = df.loc[start_dt:stop_dt]
@@ -74,10 +79,11 @@ class PRS_db(pr1_export.PRS_base):
             print(f"No data found for {gas} in the specified date range.")
             return df
 
-        # trim the last two rows if area and height are nan (this happens when the chrom is not finished)
-        if len(df) >= 2 and pd.isna(df.iloc[-2]['area']) and pd.isna(df.iloc[-2]['ht']):
+        # trim the last two rows if area and height are nan (this happens when the chrom is not finished).
+        # Only at the newest data: a range that ends in the past has no unfinished chromatograms at its end.
+        if open_end and len(df) >= 2 and pd.isna(df.iloc[-2]['area']) and pd.isna(df.iloc[-2]['ht']):
             df = df[:-2]
-        elif len(df) >= 1 and pd.isna(df.iloc[-1]['area']) and pd.isna(df.iloc[-1]['ht']):
+        elif open_end and len(df) >= 1 and pd.isna(df.iloc[-1]['area']) and pd.isna(df.iloc[-1]['ht']):
             df = df[:-1]
 
         # insure there are no duplicate index rows
@@ -524,7 +530,11 @@ def main():
 
     parser = argparse.ArgumentParser(description='Insert Perseus GCwerks data into HATS db for selected date range. If no start_date \
                                      is specifide then work on the last 30 days of data.')
-    parser.add_argument('date', nargs='?', default=get_default_date(), help='Date in the format YYMM')
+    parser.add_argument('date', nargs='?', default=get_default_date(),
+                        help="Start: YYMM, YYYYMMDD, YYYY-MM-DD or 'YYYY-MM-DD HH:MM' (default: 30 days ago, as YYMM)")
+    parser.add_argument('-e', '--end', type=str, default=None,
+                        help="Last time to load, inclusive: YYMM (through that month), YYYYMMDD, YYYY-MM-DD or "
+                             "'YYYY-MM-DD HH:MM'. Default: the newest data. With -x the export stops there too.")
     parser.add_argument('-m', '--molecules', type=str, default=prs.molecules,
                         help='Comma-separated list of molecules. Add quotes around the list if spaces are used. Default all molecules.')
     parser.add_argument('-x', '--extract', action='store_true', help='Re-extract data from GCwerks first.')
@@ -542,16 +552,24 @@ def main():
         quit()
     
     start_date = args.date
+    try:
+        start_dt = prs.parse_when(start_date)
+        end_dt = prs.parse_when(args.end, end=True) if args.end else None
+    except ValueError as e:
+        parser.error(f'bad date: {e}')
+    if end_dt is not None and end_dt < start_dt:
+        parser.error(f'the end {end_dt} is before the start {start_dt}')
     molecules = parse_molecules(args.molecules)     # returns a list of molecules
 
-    print(f"Start date: {start_date}")
+    print(f"Start date: {start_date}" + (f"; end {end_dt}" if end_dt is not None else ""))
     print("Processing the following molecules: ", molecules)
 
     if args.extract:
-        pr1_export.PRS_GCwerks_Export().export_gc_data(start_date, molecules)
+        # gcexport starts at the start's month; the load below trims to the exact start
+        pr1_export.PRS_GCwerks_Export().export_gc_data(f'{start_dt:%y%m}', molecules, end_date=args.end)
     
     for n, gas in enumerate(molecules):
-        df = prs.load_gcwerks(gas, start_date)
+        df = prs.load_gcwerks(gas, start_date, args.end or 'end')
         #print(df.loc[df['time'] > '2024-08-28 03:11:00'])
         
         if df is not None and not df.empty:
