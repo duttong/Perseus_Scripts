@@ -17,7 +17,7 @@ analyte list is currently shared by the PRS system.
 | `pr1db-gui.py` | PyQt5 GUI wrapping the above — pick analytes, pick a date range, run export + DB update, and receive live status/progress without freezing the window. |
 | `prs_lowess.py` | DataQC's Lowess smoothing of the reference standards (Matlab `mslowess`, order 1, Gaussian kernel, S0-S5 spans), a read-only copy of `prs_fetch_blank_corrected_standards`, and `validate`, which compares a recompute with `hats.interp_std_response`. |
 | `prs_recalc.py` | DataQC's Recalc (`recalc_v6.m`) in Python: fetch procedure, Lowess into `hats.interp_std_response`, short-segment S-tag changes, then `callProcForPeriod('prs_calc_mole_fractions')`. Report only without `-i`. |
-| `prs_tags.py` | DataQC's tagging rules for `hats.flags_internal` (tag list from `ccgg.tag_view`, one interpolation tag per point, `prs_calibrations_update` for tagged tank runs). Used by itxbin's `logos_data_service.py` (the lds Data view). |
+| `prs_tags.py` | DataQC's tagging rules for `hats.flags_internal` (tag list from `ccgg.tag_view`, one interpolation tag per point, `prs_calibrations_update` for tagged tank runs; `panel()`: the web page's compact tag rows, R/I paired, with short names). Used by itxbin's `logos_data_service.py` (the lds Data view). |
 
 ## Key constants
 

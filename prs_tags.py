@@ -17,6 +17,7 @@ recalculation (prs_recalc.py, or DataQC's Recalc / its daily run).  prs_data_vie
 """
 
 import os
+import re
 import sys
 
 sys.path.insert(0, '/ccg/src/db/db_utils')
@@ -54,6 +55,110 @@ def tag_layout(tags):
             by[s] = []
         by[s].append(t)
     return [[s, by[s]] for s in order]
+
+
+# Short names the generic shortening gets wrong or leaves long (tag_num: name).
+SHORT_NAMES = {
+    279: 'Poor agreement between repeat measurements',
+    282: 'Known measurement problem', 284: 'Known measurement problem',
+    12: 'Known collection problem', 13: 'Known collection problem',
+    141: 'Unknown measurement problem', 142: 'Unknown measurement problem',
+    17: 'Unknown collection problem', 18: 'Unknown collection problem',
+    91: 'Air from an interior space',
+    183: 'Measured by an external program first',
+    99: 'Suspect interference (low sensitivity)', 100: 'Suspect interference (low sensitivity)',
+    44: 'MS filament problem', 45: 'MS filament problem',
+    62: 'Water breakthrough', 135: 'Incorrect net sample pressure', 136: 'Incorrect net sample pressure',
+    292: 'Temporary tag (comparisons, other projects)', 301: 'Value on unknown or obsolete scale',
+    302: 'Value converted to current scale', 161: 'High humidity in sample', 1: 'Unknown (legacy selection tag)',
+    170: 'Known storage effects (R: not corrected, I: corrected)', 299: 'Analytical methods test',
+    16: 'Collection methods test', 118: 'Contamination during analysis',
+    8: 'Contamination during collection or storage', 283: 'Outside optimal transfer timings',
+    57: 'Retention time problem', 293: 'Also measured by another lab',
+}
+COMMENT_TAGS = (281, 37, 22)        # '0' tags: a comment with no flag (281 is the one written for an untagged point)
+SAMPLE_TYPES = (1, 3, 4, 5)         # Perseus_Instrument.SAMPLE_TYPE_NUM: HATS, CCGG, test, PFP (collection issues apply)
+_TRAIL = re.compile(r'\s*(,|;|\.\s|\(|\bthat\b|\bwhich\b|\bsuch as\b|\bresults?\b|\bbias likely\b|\bdata\b|'
+                    r'\bnot used\b|\bsee comments?\b|\bflask results\b|\*may\*).*$', re.I)
+
+
+def full_name(name):
+    """The dictionary text without the '(A..) ' flag prefix, ' [282]' and the '0 - ' of comment tags."""
+    name = re.sub(r'^\s*\([^)]*\)\s*', '', name or '')
+    name = re.sub(r'\s*\[\d+\]\s*$', '', name).strip()
+    return re.sub(r'^\d+\s*-\s*', '', name)
+
+
+def short_name(tag):
+    """A few words for the panel: the text up to its first comma, bracket or 'results ...' clause (the R/I column
+    already says how badly results are affected)."""
+    if tag['tag_num'] in SHORT_NAMES:
+        return SHORT_NAMES[tag['tag_num']]
+    full = full_name(tag['name'])
+    short = _TRAIL.sub('', full).strip(' .,-')
+    return short if len(short) >= 6 else full
+
+
+def _key(s):
+    return re.sub(r'[^a-z]', '', s.lower())
+
+
+def panel(tags, usage=None):
+    """The compact Multi-Tag panel's data: tag rows that pair a reject tag with its information partner (same letter,
+    upper/lower case, same short name), children under their parent, and the interpolation and comment tags apart.
+
+    {'smoothing': [[tag_num, flag, label, full name]], 'comment_tags': [...],
+     'rows': [{'id', 'section', 'letter', 'name', 'r', 'i', 'rfull', 'ifull', 'parent', 'use'}]}
+    usage: {tag_num: analyses tagged lately}, summed per row ('use') for the page's Common list."""
+    import difflib
+    usage = usage or {}
+    smoothing, rows, parents = [], [], {}
+    for t in tags:
+        if t['interpolation']:
+            m = re.search(r'(\d+) point span', t['name'])
+            smoothing.append([t['tag_num'], t['flag'], f"{m.group(1)}" if m else '2-pt', full_name(t['name'])])
+            continue
+        if t['tag_num'] in COMMENT_TAGS or t['flag'] == '0':
+            continue
+        section = section_of(t['section'])
+        child = t['name'].startswith(' ')
+        letter = t['flag'].upper()
+        kind = 'r' if t['reject'] else 'i'
+        name = short_name(t)
+        if child:
+            parent = parents.get((section, letter))
+            siblings = [r for r in rows if r['parent'] == (parent['id'] if parent else None) and r['section'] == section
+                        and r['letter'] == letter] if parent else []
+        else:
+            parent, siblings = None, [r for r in rows if r['parent'] is None and r['section'] == section
+                                      and r['letter'] == letter]
+        # the partner row: same letter and place, the other kind still free, a matching name
+        best, score = None, 0.0
+        for r in siblings:
+            if r[kind]:
+                continue
+            s = difflib.SequenceMatcher(None, _key(r['name']), _key(name)).ratio()
+            if s > score:
+                best, score = r, s
+        if best is not None and (score >= 0.8 or not child):
+            best[kind], best[kind + 'full'] = t['tag_num'], full_name(t['name'])
+            best['use'] += int(usage.get(t['tag_num'], 0))
+            continue
+        row = {'id': len(rows), 'section': section, 'letter': letter, 'name': name, 'r': 0, 'i': 0, 'rfull': '',
+               'ifull': '', 'parent': parent['id'] if parent else None, 'use': int(usage.get(t['tag_num'], 0))}
+        row[kind], row[kind + 'full'] = t['tag_num'], full_name(t['name'])
+        rows.append(row)
+        if not child and (section, letter) not in parents:
+            parents[(section, letter)] = row
+    return {'smoothing': smoothing, 'comment_tags': list(COMMENT_TAGS), 'sample_types': list(SAMPLE_TYPES), 'rows': rows}
+
+
+def usage(db, years=5):
+    """{tag_num: PR1/PR2 analyses carrying it} over the last years (~5 s: cache it)."""
+    rows = db.doquery('SELECT f.tag_num, COUNT(DISTINCT f.analysis_num) n FROM hats.flags_internal f '
+                      'JOIN hats.analysis a ON a.num = f.analysis_num WHERE a.inst_num IN (58, 238) '
+                      'AND a.analysis_datetime >= NOW() - INTERVAL %s YEAR GROUP BY f.tag_num', [int(years)]) or []
+    return {int(r['tag_num']): int(r['n']) for r in rows}
 
 
 def _tag(db, tag_num):
@@ -109,6 +214,27 @@ def set_comment(db, anums, pnums, comment):
     c = str(comment or '').strip()[:COMMENT_MAX]
     return db.doquery(f'UPDATE hats.flags_internal SET comment = %s WHERE analysis_num IN ({_in(anums)}) '
                       f'AND parameter_num IN ({_in(pnums)})', [c])
+
+
+def comment_points(db, anums, pnums, comment):
+    """A comment on analyses x compounds: set on every tag they carry; a point with no tag gets tag 281 ('No tag, just
+    a comment') to hold it.  An empty comment clears the comments and removes the comment-only tags (281, 37, 22)."""
+    anums, pnums = _pairs(anums, pnums)
+    c = str(comment or '').strip()[:COMMENT_MAX]
+    set_comment(db, anums, pnums, c)
+    if not c:
+        db.doquery(f'DELETE FROM hats.flags_internal WHERE analysis_num IN ({_in(anums)}) '
+                   f'AND parameter_num IN ({_in(pnums)}) AND tag_num IN ({_in(COMMENT_TAGS)})')
+        return
+    have = {(int(r['a']), int(r['p'])) for r in db.doquery(
+        f'SELECT DISTINCT analysis_num a, parameter_num p FROM hats.flags_internal WHERE analysis_num IN ({_in(anums)}) '
+        f'AND parameter_num IN ({_in(pnums)})') or []}
+    bare = [a for a in anums for p in pnums if (a, p) not in have]
+    for p in pnums:
+        mine = [a for a in anums if (a, p) not in have]
+        if mine:
+            apply_tag(db, mine, [p], COMMENT_TAGS[0], c)
+    return len(bare)
 
 
 def update_calibrations(db, anums, pnums):
