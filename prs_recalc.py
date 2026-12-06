@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""PRS (Perseus PR1/PR2) recalculation: DataQC's Recalc (recalc_v6.m) in Python.
+
+Steps, per instrument, as recalc_v6 and the daily recalc_v6_auto.m:
+  1. CALL hats.prs_fetch_blank_corrected_standards(start, end, pnum, quick, inst): the blank-corrected standards
+     with their S tags.  The procedure also deletes the automatic tags 312/313/315 of the period's standards and
+     resets the blank/standard brackets in hats.raw_data (quick = 1 only those of tagged blanks/standards).
+  2. Lowess-smooth each S segment (prs_lowess.py) and write hats.interp_std_response
+     (interp_response, interp_sens; -999.99 where a standard could not be smoothed).
+  3. A segment with fewer standards than its span is smoothed with the largest span that fits, and its S tag is
+     changed to match in hats.flags_internal.
+  4. CALL hats.callProcForPeriod('prs_calc_mole_fractions', start, end, pnum, 1, inst): normalized responses,
+     non-linearity, mole fractions, preliminary tags, pair/injection-difference and negative-value tags, and
+     hats.calibrations, a month at a time.
+
+Without -i nothing is written: the standards are fetched read only (prs_lowess.fetch_standards) and the report
+shows what step 2 would change in hats.interp_std_response and which S tags step 3 would change.
+
+    prs_recalc.py                       both instruments, the start of last month to now (the daily window)
+    prs_recalc.py --inst 238 -p 29 -s 2611 -e 2612 -i
+    prs_recalc.py --inst 58 --year 2019 --quick -i
+
+Holds the 'pr1' lock (logos_lock.py, shared with prs_ingest.py) while it writes.
+"""
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+sys.path.insert(1, os.path.dirname(_HERE))          # itxbin: logos_dates, logos_lock
+sys.path.insert(0, '/ccg/src/db/db_utils')
+
+import prs_lowess as lw
+
+INSTS = {58: 'PR1', 238: 'PR2'}
+
+
+def _sql_time(t):
+    return pd.Timestamp(t).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def call_result(db, sql, params=None):
+    """Run a CALL and return its last result set that has rows, as a DataFrame (the procedures run selects of
+    their own along the way).  Autocommit, as db_conn's doquery."""
+    conn = db._conn
+    conn.autocommit(True)
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, params)
+        best = None
+        while True:
+            if cur.description:
+                rows = cur.fetchall()
+                if rows:
+                    best = pd.DataFrame(list(rows), columns=[c[0] for c in cur.description])
+            if not cur.nextset():
+                break
+        return best
+    finally:
+        cur.close()
+
+
+def instruments_in(db, start, end):
+    rows = db.doquery('SELECT DISTINCT inst_num FROM hats.analysis WHERE analysis_datetime BETWEEN %s AND %s '
+                      'AND inst_num IN (58, 238)', [_sql_time(start), _sql_time(end)]) or []
+    return sorted(int(r['inst_num']) for r in rows)
+
+
+def tag_nums(db):
+    """S flag -> tag_num (ccgg.tag_view, hats_interpolation = 1)."""
+    rows = db.doquery('SELECT flag, tag_num FROM ccgg.tag_view WHERE hats_interpolation = 1') or []
+    return {r['flag']: int(r['tag_num']) for r in rows}
+
+
+def write_interp(db, data, log=print):
+    """Upsert hats.interp_std_response from smoothed standards (NaN -> -999.99, as DataQC)."""
+    rows = [(int(a), int(p), float(r) if np.isfinite(r) else lw.NAN_VALUE, float(s) if np.isfinite(s) else lw.NAN_VALUE)
+            for a, p, r, s in zip(data.analysis_num, data.parameter_num, data.interp_response, data.interp_sens)]
+    sql = ('INSERT INTO hats.interp_std_response (analysis_num, parameter_num, interp_response, interp_sens) '
+           'VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE interp_response = VALUES(interp_response), '
+           'interp_sens = VALUES(interp_sens)')
+    for i in range(0, len(rows), 5000):
+        db.doquery(sql, rows[i:i + 5000], multiInsert=True)
+    log(f'  interp_std_response: {len(rows)} rows written')
+
+
+def retag_short_segments(db, downgrades, log=print):
+    """Change the S tag of segments shorter than their span (DataQC: UPDATE ... WHERE iflag = old)."""
+    if not downgrades:
+        return
+    nums = tag_nums(db)
+    for anum, pnum, old, new in downgrades:
+        db.doquery('UPDATE hats.flags_internal SET iflag = %s, tag_num = %s '
+                   'WHERE analysis_num = %s AND parameter_num = %s AND tag_num = %s',
+                   [new, nums[new], anum, pnum, nums[old]])
+        log(f'  analysis {anum} pnum {pnum}: {old} -> {new} (segment shorter than its span)')
+
+
+def compare(db, data):
+    """Per compound: standards, segments, and how far the new values are from the stored ones."""
+    st = lw.stored(db, list(zip(data.analysis_num, data.parameter_num)))
+    d = data.merge(st, on=['analysis_num', 'parameter_num'], how='left')
+    d['stored_response'] = pd.to_numeric(d['stored_response'], errors='coerce')
+    d.loc[d.stored_response <= -999, 'stored_response'] = np.nan
+    d['rel'] = (d.interp_response / d.stored_response - 1).abs()
+    out = d.groupby('parameter_num').agg(
+        standards=('analysis_num', 'size'),
+        segments=('interpolation_tag', lambda s: int((s.fillna('') != '').sum())),
+        unsmoothed=('interp_response', lambda s: int(s.isna().sum())),
+        new=('stored_response', lambda s: int(s.isna().sum())),
+        changed=('rel', lambda s: int((s > 1e-6).sum())),
+        max_rel=('rel', 'max')).reset_index()
+    return out
+
+
+def recalc(db, inst_num, start, end, pnum=-1, quick=False, insert=False, log=print):
+    """One instrument's recalc.  Returns (smoothed standards, downgrades)."""
+    t0 = time.time()
+    s, e = _sql_time(start), _sql_time(end)
+    log(f'{INSTS.get(inst_num, inst_num)} (inst {inst_num}) {s} to {e}, pnum {pnum if pnum != -1 else "all"}'
+        + ('' if insert else ' (report only, nothing written)'))
+    if insert:
+        data = call_result(db, 'CALL hats.prs_fetch_blank_corrected_standards(%s, %s, %s, %s, %s)',
+                           [s, e, int(pnum), 1 if quick else 0, int(inst_num)])
+        if data is None:
+            data = pd.DataFrame(columns=['analysis_num', 'parameter_num', 'analysis_datetime', 'corrected_response',
+                                         'corrected_pressure', 'interpolation_tag'])
+        for c in ('corrected_response', 'corrected_pressure'):
+            data[c] = pd.to_numeric(data[c], errors='coerce')
+        data['analysis_datetime'] = pd.to_datetime(data['analysis_datetime'])
+        log(f'  fetched {len(data)} standards ({time.time() - t0:.0f} s)')
+    else:
+        data = lw.fetch_standards(db, inst_num, start, end, pnum)
+        log(f'  {len(data)} standards')
+    if data.empty:
+        return data, []
+    data, downgrades = lw.smooth_standards(data)
+    if insert:
+        write_interp(db, data, log)
+        retag_short_segments(db, downgrades, log)
+        t1 = time.time()
+        call_result(db, "CALL hats.callProcForPeriod('prs_calc_mole_fractions', %s, %s, %s, 1, %s)",
+                    [s, e, int(pnum), int(inst_num)])
+        log(f'  prs_calc_mole_fractions done ({time.time() - t1:.0f} s); total {time.time() - t0:.0f} s')
+    else:
+        for anum, p, old, new in downgrades:
+            log(f'  would change analysis {anum} pnum {p}: {old} -> {new} (segment shorter than its span)')
+    return data, downgrades
+
+
+def main():
+    import logos_dates
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--inst', type=int, choices=sorted(INSTS), action='append',
+                   help='58 (PR1) or 238 (PR2); repeat for both (default: those with data in the period)')
+    p.add_argument('-p', '--pnum', type=int, default=-1, help='parameter_num (default all)')
+    p.add_argument('--quick', action='store_true',
+                   help="re-bracket only flagged blanks/standards (DataQC's quick mode; default: all, as the daily run)")
+    p.add_argument('-i', '--insert', action='store_true', help='write to the database (default: report only)')
+    p.add_argument('-v', '--verbose', action='store_true', help='report every compound, not only those that change')
+    p.add_argument('--no-lock', action='store_true', help="don't take the 'pr1' lock (the caller holds it: prs_ingest.py)")
+    logos_dates.add_range_args(p)
+    a = p.parse_args()
+    insts = a.inst
+    start, end = logos_dates.resolve(a, inst_start=lw.INST_START[min(insts)] if insts else lw.INST_START[58])
+    db = lw._db()
+    insts = insts or instruments_in(db, start, end)
+    if not insts:
+        print('no PR1/PR2 data in that period')
+        return
+    lock = None
+    if a.insert and not a.no_lock:
+        import logos_lock
+        lock = logos_lock.acquire('pr1')
+    try:
+        for inst in insts:
+            data, _ = recalc(db, inst, start, end, a.pnum, a.quick, a.insert)
+            if not a.insert and not data.empty:
+                rep = compare(db, data)
+                names = {int(r['param_num']): r['display_name'] for r in db.doquery(
+                    'SELECT param_num, display_name FROM hats.analyte_list WHERE inst_num = %s', [inst]) or []}
+                rep.insert(1, 'analyte', rep.parameter_num.map(names))
+                show = rep if a.verbose else rep[(rep.changed > 0) | (rep.new > 0)]
+                pd.set_option('display.width', 200)
+                pd.set_option('display.max_rows', 500)
+                if not show.empty:
+                    print(show.to_string(index=False))
+                print(f'  {int(rep.changed.sum())} of {int(rep.standards.sum())} standards would change by more '
+                      f'than 1e-6 (relative); {int(rep.new.sum())} have no stored value')
+    finally:
+        if lock:
+            lock.close()
+
+
+if __name__ == '__main__':
+    main()

@@ -15,6 +15,9 @@ analyte list is currently shared by the PRS system.
 | `pr1_export.py` | Calls `gcexport` (one process per analyte) to dump GCwerks chromatograph data to CSV files in `/hats/gc/pr1/results/`. Defines `PRS_base` (DB connection, site/standard/analyte lookups) and `PRS_GCwerks_Export`. Backward-compatible `PR1_*` aliases remain. |
 | `pr1_gcwerks2db.py` | Reads the exported CSVs and upserts into `hats.analysis`, `hats.raw_data`, `hats.ancillary_data`, and `hats.flags_internal`. Also reads PFP logs from `/data/Perseus-1/logs/pfp.log/`. |
 | `pr1db-gui.py` | PyQt5 GUI wrapping the above — pick analytes, pick a date range, run export + DB update, and receive live status/progress without freezing the window. |
+| `prs_lowess.py` | DataQC's Lowess smoothing of the reference standards (Matlab `mslowess`, order 1, Gaussian kernel, S0-S5 spans), a read-only copy of `prs_fetch_blank_corrected_standards`, and `validate`, which compares a recompute with `hats.interp_std_response`. |
+| `prs_recalc.py` | DataQC's Recalc (`recalc_v6.m`) in Python: fetch procedure, Lowess into `hats.interp_std_response`, short-segment S-tag changes, then `callProcForPeriod('prs_calc_mole_fractions')`. Report only without `-i`. |
+| `prs_tags.py` | DataQC's tagging rules for `hats.flags_internal` (tag list from `ccgg.tag_view`, one interpolation tag per point, `prs_calibrations_update` for tagged tank runs). Used by itxbin's `logos_data_service.py` (the lds Data view). |
 
 ## Key constants
 
@@ -49,6 +52,23 @@ inclusive at the precision given: `2610` runs through 2026-10-31 23:59:59. Witho
 to the newest data, and the loader drops a trailing unfinished chromatogram (no area or height); with an
 end it keeps every row in the range. itxbin's `prs_ingest.py` (the LOGOS Load page's PRS jobs) passes
 its range this way.
+
+## Processing (being built: PRS still runs on DataQC)
+
+DataQC is the Matlab tool (github duttong/dataQC-v_105). These scripts redo its tagging, Lowess and Recalc
+for the LOGOS web Data view, writing the same live tables.
+
+```bash
+./prs_lowess.py validate --inst 238 -s 2611 -e 2612     # Python Lowess vs the stored values, by S segment
+./prs_recalc.py                                          # report only: what a recalc of last month would change
+./prs_recalc.py --inst 238 -p 29 -s 2611 -e 2611 -i      # recalc PR2 CFC-11, November 2026 (writes)
+./prs_tags.py list                                       # the tags offered, by section
+```
+
+`mslowess` as DataQC calls it is a straight-line fit through the span's nearest standards in time, weighted
+`exp(-8 (d/h)^2)` (h = the farthest of them), no robust iterations; S0 = no smoothing. It matches the stored
+values to ~1e-11 except where two standards are equally far from a point (evenly spaced runs), where Matlab's
+datenum rounding picks and the values differ by up to ~1e-6 (relative).
 
 GUI front-end (requires `$DISPLAY`):
 
