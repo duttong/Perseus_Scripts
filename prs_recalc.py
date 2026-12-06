@@ -6,12 +6,16 @@ Steps, per instrument, as recalc_v6 and the daily recalc_v6_auto.m:
      with their S tags.  The procedure also deletes the automatic tags 312/313/315 of the period's standards and
      resets the blank/standard brackets in hats.raw_data (quick = 1 only those of tagged blanks/standards).
   2. Lowess-smooth each S segment (prs_lowess.py) and write hats.interp_std_response
-     (interp_response, interp_sens; -999.99 where a standard could not be smoothed).
+     (interp_response, interp_sens; -999.99 where a standard could not be smoothed).  A compound whose first standard
+     carries no S tag is given the tag of the segment it sits in (prs_lowess.carry_in_tags; DataQC leaves it
+     unsmoothed).  A segment runs past the period's ends and is written whole.
   3. A segment with fewer standards than its span is smoothed with the largest span that fits, and its S tag is
      changed to match in hats.flags_internal.
   4. CALL hats.callProcForPeriod('prs_calc_mole_fractions', start, end, pnum, 1, inst): normalized responses,
      non-linearity, mole fractions, preliminary tags, pair/injection-difference and negative-value tags, and
-     hats.calibrations, a month at a time.
+     hats.calibrations, a month at a time.  The period is widened to the samples next to standards outside it whose
+     smoothing changed (mf_period), so they do not keep mole fractions from the old smoothing.  A compound with no
+     usable standard is left as it was (DataQC's Recalc stops with an error there).
 
 Without -i nothing is written: the standards are fetched read only (prs_lowess.fetch_standards) and the report
 shows what step 2 would change in hats.interp_std_response and which S tags step 3 would change.
@@ -85,14 +89,16 @@ def db_unlock(db):
 
 def recalc_period(db, start, end, pnum=-1, insts=None, quick=False, wait=0, log=print):
     """recalc(..., insert=True) for each instrument with data in the period (or insts), under the hats.prs_recalc
-    lock.  Raises Busy when another recalc keeps it longer than wait seconds.  Returns the instruments done."""
+    lock.  Raises Busy when another recalc keeps it longer than wait seconds.  Returns {inst_num: standards smoothed}
+    (0: no usable standard, nothing recalculated)."""
     if not db_lock(db, wait):
         raise Busy('another PRS recalc is running (a Load page job or Recalc now); try again shortly')
     try:
-        insts = insts or instruments_in(db, start, end)
-        for inst in insts:
-            recalc(db, inst, start, end, pnum, quick, insert=True, log=log)
-        return insts
+        done = {}
+        for inst in insts or instruments_in(db, start, end):
+            data, _ = recalc(db, inst, start, end, pnum, quick, insert=True, log=log)
+            done[inst] = len(data)
+        return done
     finally:
         db_unlock(db)
 
@@ -133,6 +139,40 @@ def retag_short_segments(db, downgrades, log=print):
         log(f'  analysis {anum} pnum {pnum}: {old} -> {new} (segment shorter than its span)')
 
 
+def neighbor_std(db, inst_num, t, before, skip=1):
+    """The time of the standard analysis next to t (before or after it), skip standards further on (one more than the
+    nearest, in case that one is rejected for the compound); None at the end of the record."""
+    op, order = ('<', 'DESC') if before else ('>', 'ASC')
+    r = db.doquery(f"SELECT analysis_datetime t FROM hats.analysis WHERE inst_num = %s AND sample_type = 'std' "
+                   f"AND analysis_datetime {op} %s ORDER BY analysis_datetime {order} LIMIT %s",
+                   [int(inst_num), _sql_time(t), skip + 1]) or []
+    return pd.Timestamp(r[-1]['t']) if r else None
+
+
+def mf_period(db, inst_num, start, end, data):
+    """The period prs_calc_mole_fractions has to cover: the recalc's own, widened to the samples bracketed by standards
+    outside it whose smoothing changes (a segment that runs past the period's ends is smoothed and written whole).
+    Call it before write_interp, which it compares with."""
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    out = data[(data.analysis_datetime < start) | (data.analysis_datetime > end)]
+    if out.empty:
+        return start, end
+    d = out.merge(lw.stored(db, list(zip(out.analysis_num, out.parameter_num))),
+                  on=['analysis_num', 'parameter_num'], how='left')
+    old = pd.to_numeric(d['stored_response'], errors='coerce')
+    old = old.where(old > -999)
+    new = pd.to_numeric(d['interp_response'], errors='coerce')
+    same = (old.isna() & new.isna()) | ((new / old - 1).abs() <= 1e-6)
+    t = d.loc[~same, 'analysis_datetime']
+    if t.empty:
+        return start, end
+    if t.min() < start:
+        start = neighbor_std(db, inst_num, t.min(), True) or t.min()
+    if t.max() > end:
+        end = neighbor_std(db, inst_num, t.max(), False) or pd.Timestamp.utcnow().tz_localize(None)
+    return start, end
+
+
 def compare(db, data):
     """Per compound: standards, segments, and how far the new values are from the stored ones."""
     st = lw.stored(db, list(zip(data.analysis_num, data.parameter_num)))
@@ -170,14 +210,23 @@ def recalc(db, inst_num, start, end, pnum=-1, quick=False, insert=False, log=pri
         data = lw.fetch_standards(db, inst_num, start, end, pnum)
         log(f'  {len(data)} standards')
     if data.empty:
+        log('  no usable standards: smoothing and mole fractions not recalculated')
         return data, []
+    data['interpolation_tag'] = data['interpolation_tag'].fillna('').astype(str).str.strip()
+    carried = lw.carry_in_tags(db, inst_num, data)
+    for (a, p), flag in sorted(carried.items()):
+        log(f'  analysis {a} pnum {p}: first standard, smoothed with its segment\'s {flag}')
     data, downgrades = lw.smooth_standards(data)
+    downgrades = [d for d in downgrades if (d[0], d[1]) not in carried]
+    mf_s, mf_e = mf_period(db, inst_num, start, end, data)
+    if (mf_s, mf_e) != (pd.Timestamp(start), pd.Timestamp(end)):
+        log(f'  mole fractions from {_sql_time(mf_s)} to {_sql_time(mf_e)}: smoothing outside the period changed')
     if insert:
         write_interp(db, data, log)
         retag_short_segments(db, downgrades, log)
         t1 = time.time()
         call_result(db, "CALL hats.callProcForPeriod('prs_calc_mole_fractions', %s, %s, %s, 1, %s)",
-                    [s, e, int(pnum), int(inst_num)])
+                    [_sql_time(mf_s), _sql_time(mf_e), int(pnum), int(inst_num)])
         log(f'  prs_calc_mole_fractions done ({time.time() - t1:.0f} s); total {time.time() - t0:.0f} s')
     else:
         for anum, p, old, new in downgrades:

@@ -19,19 +19,32 @@ recalculation (prs_recalc.py, or DataQC's Recalc / its daily run).  prs_data_vie
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, '/ccg/src/db/db_utils')
 
 COMMENT_MAX = 255
+TAG_LIST_TTL = 600          # seconds: a tag added to ccgg.tag_view shows up within this long in a long-running service
+_tag_list = {'at': 0.0, 'tags': None}
 
 
 def tag_list(db):
-    """[{tag_num, flag, name, section, reject, interpolation}] in DataQC's order."""
+    """[{tag_num, flag, name, section, reject, interpolation}] in DataQC's order (cached TAG_LIST_TTL seconds)."""
+    if _tag_list['tags'] is not None and time.time() - _tag_list['at'] < TAG_LIST_TTL:
+        return _tag_list['tags']
     rows = db.doquery('SELECT tag_num, flag, display_name, group_name, reject, hats_interpolation '
                       'FROM ccgg.tag_view WHERE hats_perseus = 1 AND automated != 1 ORDER BY hats_sort') or []
-    return [{'tag_num': int(r['tag_num']), 'flag': r['flag'] or '', 'name': r['display_name'] or '',
+    tags = [{'tag_num': int(r['tag_num']), 'flag': r['flag'] or '', 'name': r['display_name'] or '',
              'section': r['group_name'] or '', 'reject': int(r['reject'] or 0),
              'interpolation': int(r['hats_interpolation'] or 0)} for r in rows]
+    if tags:
+        _tag_list.update(at=time.time(), tags=tags)
+    return tags
+
+
+def interpolation_tags(db):
+    """The S tags' tag_nums."""
+    return {t['tag_num'] for t in tag_list(db) if t['interpolation']}
 
 
 def section_of(group_name):
@@ -222,10 +235,45 @@ def set_comment(db, anums, pnums, comment):
                       f'AND parameter_num IN ({_in(pnums)})', [c])
 
 
+def measured_by(db, anums):
+    """{analysis_num: {parameter_num, ...}}: the compounds each analysis has raw data for (PR1 and PR2, and PR1 over the
+    years, measure different sets)."""
+    out = {int(a): set() for a in anums}
+    for r in db.doquery(f'SELECT DISTINCT analysis_num a, parameter_num p FROM hats.raw_data '
+                        f'WHERE analysis_num IN ({_in(anums)})') or []:
+        out[int(r['a'])].add(int(r['p']))
+    return out
+
+
 def measured_compounds(db, anums):
-    """The parameter_nums the analyses have raw data for (PR1 and PR2 measure different sets)."""
-    rows = db.doquery(f'SELECT DISTINCT parameter_num p FROM hats.raw_data WHERE analysis_num IN ({_in(anums)})') or []
-    return sorted(int(r['p']) for r in rows)
+    """The parameter_nums any of the analyses has raw data for."""
+    return sorted(set().union(*measured_by(db, anums).values()))
+
+
+def apply_measured(db, anums, pnums, tag_num, comment=None):
+    """apply_tag() on each analysis for only those of pnums it measured (Copy Tags to every compound).  comment: set
+    where the tag has none yet (fill_comment).  Returns the rows written."""
+    groups = {}
+    for a, have in measured_by(db, anums).items():
+        ps = frozenset(have & set(int(p) for p in pnums))
+        if ps:
+            groups.setdefault(ps, []).append(a)
+    n = 0
+    for ps, ans in groups.items():
+        n += apply_tag(db, ans, ps, tag_num)
+        if comment:
+            fill_comment(db, ans, ps, tag_num, comment)
+    return n
+
+
+def fill_comment(db, anums, pnums, tag_num, comment):
+    """Put the comment on the tag where it has none (a copied tag takes its source's comment, keeping any already there)."""
+    anums, pnums = _pairs(anums, pnums)
+    c = str(comment or '').strip()[:COMMENT_MAX]
+    if c:
+        db.doquery(f"UPDATE hats.flags_internal SET comment = %s WHERE analysis_num IN ({_in(anums)}) "
+                   f"AND parameter_num IN ({_in(pnums)}) AND tag_num = %s AND (comment IS NULL OR comment = '')",
+                   [c, int(tag_num)])
 
 
 def usual_spans(db, inst_num, before, pnums, years=1):
@@ -281,23 +329,24 @@ def new_segment(db, anums, flag=None, default='S1'):
 
 def comment_points(db, anums, pnums, comment):
     """A comment on analyses x compounds: set on every tag they carry; a point with no tag gets tag 281 ('No tag, just
-    a comment') to hold it.  An empty comment clears the comments and removes the comment-only tags (281, 37, 22)."""
+    a comment') to hold it.  An empty comment clears the comments and removes the comment-only tags (281, 37, 22).
+    Returns the number of points given tag 281."""
     anums, pnums = _pairs(anums, pnums)
     c = str(comment or '').strip()[:COMMENT_MAX]
     set_comment(db, anums, pnums, c)
     if not c:
         db.doquery(f'DELETE FROM hats.flags_internal WHERE analysis_num IN ({_in(anums)}) '
                    f'AND parameter_num IN ({_in(pnums)}) AND tag_num IN ({_in(COMMENT_TAGS)})')
-        return
+        return 0
     have = {(int(r['a']), int(r['p'])) for r in db.doquery(
         f'SELECT DISTINCT analysis_num a, parameter_num p FROM hats.flags_internal WHERE analysis_num IN ({_in(anums)}) '
         f'AND parameter_num IN ({_in(pnums)})') or []}
-    bare = [a for a in anums for p in pnums if (a, p) not in have]
+    bare = 0
     for p in pnums:
         mine = [a for a in anums if (a, p) not in have]
         if mine:
-            apply_tag(db, mine, [p], COMMENT_TAGS[0], c)
-    return len(bare)
+            bare += apply_tag(db, mine, [p], COMMENT_TAGS[0], c)
+    return bare
 
 
 def update_calibrations(db, anums, pnums):

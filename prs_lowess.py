@@ -135,9 +135,8 @@ def fetch_standards(db, inst_num, start, end, pnum=-1, carry_in=False):
     those tags are ignored here, as they would be after it ran).
 
     Rows from the compound's last S tag at or before start (looked for up to 6 weeks back) up to, not including, its
-    first S tag at or after end; standards with raw_response > 0 and no reject tag.  carry_in=True gives the first
-    standard the S tag that opened its segment when that tag sits on a sample; the procedure means to, but its
-    `is null` test never matches (the column defaults to ''), so DataQC leaves those standards unsmoothed."""
+    first S tag at or after end; standards with raw_response > 0 and no reject tag.  carry_in=True: carry_in_tags(),
+    which the procedure means to do but does not, so DataQC leaves those standards unsmoothed."""
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     adj_start, adj_end = start - timedelta(weeks=6), end + timedelta(weeks=6)
     pfilter = '' if int(pnum) == -1 else f' AND fi.parameter_num = {int(pnum)}'
@@ -190,13 +189,32 @@ def fetch_standards(db, inst_num, start, end, pnum=-1, carry_in=False):
     data = data[[(int(a), int(p)) not in rej for a, p in zip(data.analysis_num, data.parameter_num)]]
     data = data.sort_values(['parameter_num', 'analysis_datetime'], kind='stable').reset_index(drop=True)
     if carry_in:
-        for pnum_, g in data.groupby('parameter_num'):
-            i = g.index[0]
-            if data.at[i, 'interpolation_tag'] == '':
-                prior = tags[(tags.parameter_num == pnum_) & (tags.analysis_datetime <= data.at[i, 'analysis_datetime'])]
-                if not prior.empty:
-                    data.at[i, 'interpolation_tag'] = prior.sort_values('analysis_datetime').flag.iloc[-1]
+        carry_in_tags(db, inst_num, data)
     return data
+
+
+def carry_in_tags(db, inst_num, data):
+    """Give each compound's first standard the S tag of the segment it sits in when it carries none, so it is smoothed:
+    the tag is on a sample (the fetch procedure's carry-in tests `is null`, but the column defaults to ''), or more than
+    the procedure's 6 weeks back.  data: one instrument's standards; changed in place.  Returns the
+    {(analysis_num, parameter_num): flag} given a tag (their segment's length is not known, so they are never downgraded)."""
+    carried = {}
+    if data.empty:
+        return carried
+    tags = data['interpolation_tag'].fillna('').astype(str).str.strip()
+    for pnum, g in data.groupby('parameter_num'):
+        i = g['analysis_datetime'].idxmin()
+        if tags[i] in SPANS:
+            continue
+        r = db.doquery("""SELECT td.flag FROM hats.flags_internal fi JOIN ccgg.tag_dictionary td ON td.num = fi.tag_num
+                          JOIN hats.analysis a ON a.num = fi.analysis_num
+                          WHERE td.hats_interpolation = 1 AND fi.parameter_num = %s AND a.inst_num = %s
+                            AND a.analysis_datetime <= %s ORDER BY a.analysis_datetime DESC LIMIT 1""",
+                       [int(pnum), int(inst_num), str(data.at[i, 'analysis_datetime'])]) or []
+        if r and r[0]['flag'] in SPANS:
+            data.at[i, 'interpolation_tag'] = r[0]['flag']
+            carried[(int(data.at[i, 'analysis_num']), int(pnum))] = r[0]['flag']
+    return carried
 
 
 def stored(db, anums_pnums):
@@ -215,7 +233,7 @@ def validate(db, inst_num, start, end, pnum=-1, tol=1e-6, carry_in=False):
     data = fetch_standards(db, inst_num, start, end, pnum, carry_in=carry_in)
     if data.empty:
         print('no standards in that period')
-        return pd.DataFrame()
+        return pd.DataFrame(), []
     data, downgrades = smooth_standards(data)
     data = data.merge(stored(db, list(zip(data.analysis_num, data.parameter_num))),
                       on=['analysis_num', 'parameter_num'], how='left')
