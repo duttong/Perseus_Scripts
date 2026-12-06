@@ -222,6 +222,63 @@ def set_comment(db, anums, pnums, comment):
                       f'AND parameter_num IN ({_in(pnums)})', [c])
 
 
+def measured_compounds(db, anums):
+    """The parameter_nums the analyses have raw data for (PR1 and PR2 measure different sets)."""
+    rows = db.doquery(f'SELECT DISTINCT parameter_num p FROM hats.raw_data WHERE analysis_num IN ({_in(anums)})') or []
+    return sorted(int(r['p']) for r in rows)
+
+
+def usual_spans(db, inst_num, before, pnums, years=1):
+    """{pnum: flag}: the smoothing span (S1-S5; S0 breaks don't count) each compound was given most often in the
+    years before the time, the most recent of those on a tie: the span it goes back to when a new segment starts."""
+    rows = db.doquery(f"""SELECT fi.parameter_num p, td.flag, a.analysis_datetime t
+                          FROM hats.flags_internal fi JOIN ccgg.tag_dictionary td ON td.num = fi.tag_num
+                          JOIN hats.analysis a ON a.num = fi.analysis_num
+                          WHERE td.hats_interpolation = 1 AND td.flag != 'S0' AND a.inst_num = %s
+                            AND a.analysis_datetime < %s AND a.analysis_datetime >= %s - INTERVAL %s YEAR
+                            AND fi.parameter_num IN ({_in(pnums)})
+                          ORDER BY a.analysis_datetime""", [int(inst_num), str(before), str(before), int(years)]) or []
+    count, last = {}, {}
+    for i, r in enumerate(rows):
+        key = (int(r['p']), r['flag'])
+        count[key] = count.get(key, 0) + 1
+        last[key] = i
+    out = {}
+    for (p, f), n in count.items():
+        best = out.get(p)
+        if best is None or (n, last[(p, f)]) > (count[(p, best)], last[(p, best)]):
+            out[p] = f
+    return out
+
+
+def new_segment(db, anums, flag=None, default='S1'):
+    """Start a new sensitivity segment at the analyses on every compound they measured, as PRS does at an instrument
+    event: flag ('S0' for a break, or any S flag) on all of them, or flag None = each compound's usual span
+    (usual_spans before the earliest analysis; default for a compound with none).  Any other S tag on those points
+    is replaced (apply_tag).  Returns {flag: [pnums]}."""
+    anums, _ = _pairs(anums, [0])
+    pnums = measured_compounds(db, anums)
+    if not pnums:
+        raise ValueError('no compounds measured on those analyses')
+    tags = {t['flag']: t for t in tag_list(db) if t['interpolation']}
+    if flag is not None:
+        if flag not in tags:
+            raise ValueError(f'{flag} is not an S tag')
+        groups = {flag: pnums}
+    else:
+        r = db.doquery(f'SELECT inst_num, MIN(analysis_datetime) t FROM hats.analysis WHERE num IN ({_in(anums)}) '
+                       'GROUP BY inst_num') or []
+        if len(r) != 1:
+            raise ValueError('pick points of one instrument (PR1 or PR2) for a new segment')
+        usual = usual_spans(db, int(r[0]['inst_num']), r[0]['t'], pnums)
+        groups = {}
+        for p in pnums:
+            groups.setdefault(usual.get(p, default), []).append(p)
+    for f, ps in sorted(groups.items()):
+        apply_tag(db, anums, ps, tags[f]['tag_num'])
+    return groups
+
+
 def comment_points(db, anums, pnums, comment):
     """A comment on analyses x compounds: set on every tag they carry; a point with no tag gets tag 281 ('No tag, just
     a comment') to hold it.  An empty comment clears the comments and removes the comment-only tags (281, 37, 22)."""
