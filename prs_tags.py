@@ -73,7 +73,7 @@ SHORT_NAMES = {
     302: 'Value converted to current scale', 161: 'High humidity in sample', 1: 'Unknown (legacy selection tag)',
     170: 'Known storage effects (R: not corrected, I: corrected)', 299: 'Analytical methods test',
     16: 'Collection methods test', 118: 'Contamination during analysis',
-    8: 'Contamination during collection or storage', 283: 'Outside optimal transfer timings',
+    8: 'Contamination during collection or storage', 283: 'Outside optimal transfer timings', 285: 'Outside optimal transfer timings',
     57: 'Retention time problem', 293: 'Also measured by another lab',
 }
 COMMENT_TAGS = (281, 37, 22)        # '0' tags: a comment with no flag (281 is the one written for an untagged point)
@@ -94,6 +94,10 @@ def short_name(tag):
     already says how badly results are affected)."""
     if tag['tag_num'] in SHORT_NAMES:
         return SHORT_NAMES[tag['tag_num']]
+    return _auto_short(tag)
+
+
+def _auto_short(tag):
     full = full_name(tag['name'])
     short = _TRAIL.sub('', full).strip(' .,-')
     return short if len(short) >= 6 else full
@@ -124,7 +128,7 @@ def panel(tags, usage=None):
         child = t['name'].startswith(' ')
         letter = t['flag'].upper()
         kind = 'r' if t['reject'] else 'i'
-        name = short_name(t)
+        name, key = short_name(t), _key(_auto_short(t))      # shown; matched (hand names would break the match)
         if child:
             parent = parents.get((section, letter))
             siblings = [r for r in rows if r['parent'] == (parent['id'] if parent else None) and r['section'] == section
@@ -137,19 +141,21 @@ def panel(tags, usage=None):
         for r in siblings:
             if r[kind]:
                 continue
-            s = difflib.SequenceMatcher(None, _key(r['name']), _key(name)).ratio()
+            s = difflib.SequenceMatcher(None, r['key'], key).ratio()
             if s > score:
                 best, score = r, s
         if best is not None and (score >= 0.8 or not child):
             best[kind], best[kind + 'full'] = t['tag_num'], full_name(t['name'])
             best['use'] += int(usage.get(t['tag_num'], 0))
             continue
-        row = {'id': len(rows), 'section': section, 'letter': letter, 'name': name, 'r': 0, 'i': 0, 'rfull': '',
+        row = {'id': len(rows), 'section': section, 'letter': letter, 'name': name, 'key': key, 'r': 0, 'i': 0, 'rfull': '',
                'ifull': '', 'parent': parent['id'] if parent else None, 'use': int(usage.get(t['tag_num'], 0))}
         row[kind], row[kind + 'full'] = t['tag_num'], full_name(t['name'])
         rows.append(row)
         if not child and (section, letter) not in parents:
             parents[(section, letter)] = row
+    for r in rows:
+        del r['key']
     return {'smoothing': smoothing, 'comment_tags': list(COMMENT_TAGS), 'sample_types': list(SAMPLE_TYPES), 'rows': rows}
 
 
