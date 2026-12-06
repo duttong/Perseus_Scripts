@@ -20,7 +20,9 @@ shows what step 2 would change in hats.interp_std_response and which S tags step
     prs_recalc.py --inst 238 -p 29 -s 2611 -e 2612 -i
     prs_recalc.py --inst 58 --year 2019 --quick -i
 
-Holds the 'pr1' lock (logos_lock.py, shared with prs_ingest.py) while it writes.
+While it writes it holds the MySQL lock hats.prs_recalc (GET_LOCK: one PRS recalc at a time across hosts, the
+lds web page's Recalc now on omi and the Load page's jobs on catsdata), and, run from the command line, the 'pr1'
+file lock (logos_lock.py, shared with prs_ingest.py on this host).  DataQC takes neither.
 """
 
 import argparse
@@ -39,6 +41,7 @@ sys.path.insert(0, '/ccg/src/db/db_utils')
 import prs_lowess as lw
 
 INSTS = {58: 'PR1', 238: 'PR2'}
+LOCK_NAME = 'hats.prs_recalc'
 
 
 def _sql_time(t):
@@ -64,6 +67,34 @@ def call_result(db, sql, params=None):
         return best
     finally:
         cur.close()
+
+
+class Busy(RuntimeError):
+    """Another PRS recalc holds the lock."""
+
+
+def db_lock(db, wait):
+    """Take the hats.prs_recalc lock, waiting up to wait seconds; False if another recalc holds it."""
+    r = call_result(db, 'SELECT GET_LOCK(%s, %s) AS got', [LOCK_NAME, int(wait)])
+    return r is not None and r['got'].iloc[0] is not None and int(r['got'].iloc[0]) == 1
+
+
+def db_unlock(db):
+    call_result(db, 'SELECT RELEASE_LOCK(%s) AS released', [LOCK_NAME])
+
+
+def recalc_period(db, start, end, pnum=-1, insts=None, quick=False, wait=0, log=print):
+    """recalc(..., insert=True) for each instrument with data in the period (or insts), under the hats.prs_recalc
+    lock.  Raises Busy when another recalc keeps it longer than wait seconds.  Returns the instruments done."""
+    if not db_lock(db, wait):
+        raise Busy('another PRS recalc is running (a Load page job or Recalc now); try again shortly')
+    try:
+        insts = insts or instruments_in(db, start, end)
+        for inst in insts:
+            recalc(db, inst, start, end, pnum, quick, insert=True, log=log)
+        return insts
+    finally:
+        db_unlock(db)
 
 
 def instruments_in(db, start, end):
@@ -179,9 +210,12 @@ def main():
         import logos_lock
         lock = logos_lock.acquire('pr1')
     try:
+        if a.insert:
+            recalc_period(db, start, end, a.pnum, insts, a.quick, wait=3600)
+            return
         for inst in insts:
             data, _ = recalc(db, inst, start, end, a.pnum, a.quick, a.insert)
-            if not a.insert and not data.empty:
+            if not data.empty:
                 rep = compare(db, data)
                 names = {int(r['param_num']): r['display_name'] for r in db.doquery(
                     'SELECT param_num, display_name FROM hats.analyte_list WHERE inst_num = %s', [inst]) or []}
