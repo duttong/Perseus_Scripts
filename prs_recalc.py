@@ -219,8 +219,12 @@ def recalc(db, inst_num, start, end, pnum=-1, quick=False, insert=False, log=pri
     for (a, p), flag in sorted(carried.items()):
         log(f'  analysis {a} pnum {p}: first standard, smoothed with its segment\'s {flag}')
     moved = lw.apply_sample_tags(db, inst_num, data)
-    for (a, p), (sa, st) in sorted(moved.items()):
-        log(f'  analysis {sa} pnum {p}: S tag on a sample ({_sql_time(st)}), its segment starts at standard {a}')
+    by_sample = {}
+    for (a, p), (sa, st) in moved.items():
+        by_sample.setdefault((sa, st, a), []).append(p)
+    for (sa, st, a), ps in sorted(by_sample.items()):
+        log(f'  analysis {sa}: S tag on a sample ({_sql_time(st)}), its segment starts at standard {a} '
+            f'({len(ps)} pnum{"s" if len(ps) != 1 else ""})')
     data, downgrades = lw.smooth_standards(data)
     # a short segment's S tag is changed where it is: on the sample for a segment started on one
     downgrades = [(moved[(a, p)][0] if (a, p) in moved else a, p, old, new)
