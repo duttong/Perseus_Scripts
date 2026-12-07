@@ -7,7 +7,10 @@ writes both to hats.interp_std_response.  The stored procedure prs_calc_mole_fra
 
 An S tag (S0-S5, tags 271-276, hats_interpolation = 1 in ccgg.tag_view) on an analysis starts a segment for
 that compound; the segment runs to the next S tag of the compound.  Spans: S0 = 1 (no smoothing: the standard's
-own value), S1-S5 = 10, 20, 30, 40, 50 points.
+own value), S1-S5 = 10, 20, 30, 40, 50 points.  An S tag on a sample (a tank, flask, burn ...) starts a segment too: here
+(apply_sample_tags) its first standard after the tag opens it.  DataQC fetches standards only and runs the Lowess across
+such a break.  The samples between the two standards on either side take the earlier standard's smoothed value before
+the tagged sample and the later one's from it (held_curve; prs_calc_mole_fractions).
 
 Matlab's call is mslowess(datenum, y, 'Order', 1, 'Span', span, 'Kernel', 'gaussian'), which is: for each point,
 a weighted straight-line fit through the `span` standards nearest to it in time, with weights
@@ -217,6 +220,95 @@ def carry_in_tags(db, inst_num, data):
     return carried
 
 
+def sample_tags(db, inst_num, start, end, pnum=-1):
+    """S tags put on analyses other than standards (tanks, flasks, burns ...) between start and end: DataFrame
+    analysis_num, parameter_num, analysis_datetime, flag."""
+    pfilter = '' if int(pnum) == -1 else f' AND fi.parameter_num = {int(pnum)}'
+    out = pd.DataFrame(db.doquery(
+        f"""SELECT a.num AS analysis_num, fi.parameter_num, a.analysis_datetime, td.flag
+            FROM hats.flags_internal fi JOIN hats.analysis a ON a.num = fi.analysis_num
+            JOIN ccgg.tag_dictionary td ON td.num = fi.tag_num
+            WHERE td.hats_interpolation = 1 AND a.sample_type <> 'std' AND a.inst_num = %s
+              AND a.analysis_datetime BETWEEN %s AND %s{pfilter}""",
+        [int(inst_num), str(pd.Timestamp(start)), str(pd.Timestamp(end))]) or [],
+        columns=['analysis_num', 'parameter_num', 'analysis_datetime', 'flag'])
+    if not out.empty:
+        out['analysis_datetime'] = pd.to_datetime(out['analysis_datetime'])
+        out['parameter_num'] = out['parameter_num'].astype(int)
+        out['analysis_num'] = out['analysis_num'].astype(int)
+    return out.sort_values('analysis_datetime', kind='stable')
+
+
+def apply_sample_tags(db, inst_num, data):
+    """Start a segment at each S tag on a sample that falls among a compound's standards: the first standard after it
+    gets its tag for the smoothing, so the Lowess does not run across the break.  DataQC never does this (its fetch
+    returns standards only, with their own tags), so a segment started on a sample is smoothed into the one before.
+    A standard's own S tag is kept; of several sample tags before one standard the last wins.  A tag before a compound's
+    first standard is carry_in_tags()'s, one after its last starts nothing yet.  data: one instrument's standards with
+    interpolation_tag; changed in place.  Returns {(std analysis_num, parameter_num): (sample analysis_num, its time)}."""
+    moved = {}
+    if data.empty:
+        return moved
+    tags = sample_tags(db, inst_num, data['analysis_datetime'].min(), data['analysis_datetime'].max())
+    if tags.empty:
+        return moved
+    for pnum, g in data.groupby('parameter_num'):
+        st = tags[tags.parameter_num == int(pnum)]
+        if st.empty:
+            continue
+        times = g['analysis_datetime'].to_numpy()
+        own = g['interpolation_tag'].fillna('').astype(str).str.strip()
+        for anum, t, flag in zip(st.analysis_num, st.analysis_datetime, st.flag):
+            j = int(np.searchsorted(times, np.datetime64(t), side='right'))
+            if j == 0 or j >= len(g) or flag not in SPANS:
+                continue
+            i = g.index[j]
+            if own[i] in SPANS:
+                continue        # the standard starts a segment of its own
+            data.at[i, 'interpolation_tag'] = flag
+            moved[(int(data.at[i, 'analysis_num']), int(pnum))] = (int(anum), pd.Timestamp(t))
+    return moved
+
+
+def segment_breaks(data, moved):
+    """held_curve()'s breaks for one compound's smoothed standards: the time of each standard's own S tag and of each
+    sample tag apply_sample_tags() moved onto a standard (the sample's time, not the standard's)."""
+    tags = data['interpolation_tag'].fillna('').astype(str).str.strip()
+    out = []
+    for a, p, t, tag in zip(data.analysis_num, data.parameter_num, data.analysis_datetime, tags):
+        if tag in SPANS:
+            out.append(moved[(int(a), int(p))][1] if (int(a), int(p)) in moved else pd.Timestamp(t))
+    return np.array(pd.to_datetime(out), dtype='datetime64[ns]')
+
+
+def held_curve(t, std_t, std_v, breaks):
+    """The smoothed standard response at times t (all numpy datetime64 or float), as the mole fractions use it: linear in
+    time between the standards on either side, except where a segment starts between them (a break at b, after the earlier
+    standard and at or before the later one): before b the earlier standard's value (its segment held up to the break),
+    from b the later one's (the new segment held back to it).  A break on the later standard itself (its own S tag) holds
+    the earlier value throughout, as prs_intermediate_calcs_response_view does.  NaN outside the standards.
+    Returns (values, held) with held True where a break decided the value."""
+    t = np.asarray(t).astype('datetime64[s]').astype(float) if np.asarray(t).dtype.kind == 'M' else np.asarray(t, float)
+    x = np.asarray(std_t)
+    x = x.astype('datetime64[s]').astype(float) if x.dtype.kind == 'M' else x.astype(float)
+    v = np.asarray(std_v, float)
+    b = np.asarray(breaks)
+    b = np.sort(b.astype('datetime64[s]').astype(float) if b.dtype.kind == 'M' else b.astype(float))
+    out = np.interp(t, x, v, left=np.nan, right=np.nan) if len(x) else np.full(len(t), np.nan)
+    held = np.zeros(len(t), bool)
+    if len(x) < 2 or not len(b):
+        return out, held
+    post = np.searchsorted(x, t, side='left')        # the standard at or after t
+    inside = (post > 0) & (post < len(x)) & (x[np.minimum(post, len(x) - 1)] != t)
+    pre = np.clip(post - 1, 0, len(x) - 1)
+    post = np.clip(post, 0, len(x) - 1)
+    k = np.searchsorted(b, x[post], side='right') - 1                    # the last break at or before the later standard
+    bk = np.where(k >= 0, b[np.clip(k, 0, len(b) - 1)], -np.inf)
+    held = inside & (bk > x[pre])
+    out = np.where(held, np.where(t < bk, v[pre], v[post]), out)
+    return out, held
+
+
 def stored(db, anums_pnums):
     """hats.interp_std_response rows for [(analysis_num, parameter_num)], as a DataFrame."""
     anums = sorted({a for a, _ in anums_pnums})
@@ -228,9 +320,12 @@ def stored(db, anums_pnums):
     return pd.DataFrame(rows, columns=['analysis_num', 'parameter_num', 'stored_response', 'stored_sens'])
 
 
-def validate(db, inst_num, start, end, pnum=-1, tol=1e-6, carry_in=False):
-    """Compare a read-only recompute with hats.interp_std_response.  Returns the per-segment summary."""
+def validate(db, inst_num, start, end, pnum=-1, tol=1e-6, carry_in=False, with_sample_tags=False):
+    """Compare a read-only recompute with hats.interp_std_response.  Returns the per-segment summary.  By default as
+    DataQC smooths; with_sample_tags: as prs_recalc does (S tags on samples start segments)."""
     data = fetch_standards(db, inst_num, start, end, pnum, carry_in=carry_in)
+    if with_sample_tags:
+        apply_sample_tags(db, inst_num, data)
     if data.empty:
         print('no standards in that period')
         return pd.DataFrame(), []
@@ -263,11 +358,12 @@ def main():
     v.add_argument('-p', '--pnum', type=int, default=-1, help='parameter_num (default all)')
     v.add_argument('--tol', type=float, default=1e-6, help='largest relative difference counted as a match')
     v.add_argument('--carry-in', action='store_true', help="give a segment's first standard a carried-in S tag")
+    v.add_argument('--sample-tags', action='store_true', help='S tags on samples start segments (as prs_recalc)')
     v.add_argument('-v', '--verbose', action='store_true', help='list every segment, not only mismatches')
     logos_dates.add_range_args(v)
     a = p.parse_args()
     start, end = logos_dates.resolve(a, inst_start=INST_START.get(a.inst))
-    seg, downgrades = validate(_db(), a.inst, start, end, a.pnum, a.tol, a.carry_in)
+    seg, downgrades = validate(_db(), a.inst, start, end, a.pnum, a.tol, a.carry_in, a.sample_tags)
     if seg.empty:
         return
     pd.set_option('display.width', 200)

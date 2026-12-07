@@ -9,8 +9,10 @@ Steps, per instrument, as recalc_v6 and the daily recalc_v6_auto.m:
      (interp_response, interp_sens; -999.99 where a standard could not be smoothed).  A compound whose first standard
      carries no S tag is given the tag of the segment it sits in (prs_lowess.carry_in_tags; DataQC leaves it
      unsmoothed).  A segment runs past the period's ends and is written whole.
+     An S tag on a sample (tank, flask, burn ...) starts a segment at the first standard after it
+     (prs_lowess.apply_sample_tags); DataQC runs the Lowess across it.
   3. A segment with fewer standards than its span is smoothed with the largest span that fits, and its S tag is
-     changed to match in hats.flags_internal.
+     changed to match in hats.flags_internal (on the sample, for a segment started on one).
   4. CALL hats.callProcForPeriod('prs_calc_mole_fractions', start, end, pnum, 1, inst): normalized responses,
      non-linearity, mole fractions, preliminary tags, pair/injection-difference and negative-value tags, and
      hats.calibrations, a month at a time.  The period is widened to the samples next to standards outside it whose
@@ -216,8 +218,13 @@ def recalc(db, inst_num, start, end, pnum=-1, quick=False, insert=False, log=pri
     carried = lw.carry_in_tags(db, inst_num, data)
     for (a, p), flag in sorted(carried.items()):
         log(f'  analysis {a} pnum {p}: first standard, smoothed with its segment\'s {flag}')
+    moved = lw.apply_sample_tags(db, inst_num, data)
+    for (a, p), (sa, st) in sorted(moved.items()):
+        log(f'  analysis {sa} pnum {p}: S tag on a sample ({_sql_time(st)}), its segment starts at standard {a}')
     data, downgrades = lw.smooth_standards(data)
-    downgrades = [d for d in downgrades if (d[0], d[1]) not in carried]
+    # a short segment's S tag is changed where it is: on the sample for a segment started on one
+    downgrades = [(moved[(a, p)][0] if (a, p) in moved else a, p, old, new)
+                  for a, p, old, new in downgrades if (a, p) not in carried]
     mf_s, mf_e = mf_period(db, inst_num, start, end, data)
     if (mf_s, mf_e) != (pd.Timestamp(start), pd.Timestamp(end)):
         log(f'  mole fractions from {_sql_time(mf_s)} to {_sql_time(mf_e)}: smoothing outside the period changed')
