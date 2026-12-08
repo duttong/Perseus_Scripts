@@ -138,13 +138,7 @@ class PRS_db(pr1_export.PRS_base):
         df['site_num'] = df['site'].map(self.sites).fillna(0).astype(int)
 
         # Data processing steps...
-        standards = self.prs_standards()
-        standards_num = {k: v[0] for k, v in standards.items()}
-        standards_sn = {k: v[1] for k, v in standards.items()}
-        # standardized serial number
-        df['serial_num'] = df['standard'].map(standards_sn).fillna('unknown')
-        # unique number assigned to a serial number (this column is slatted to go away)
-        df['standard_num'] = df['standard'].map(standards_num).fillna(0)
+        self.assign_standards(df)
         
         # code lab_num not sure what it is used for?
         lab_num_mapping = {
@@ -177,6 +171,18 @@ class PRS_db(pr1_export.PRS_base):
         print(f'{gas} gcwerks results loaded.')
         return df
     
+    def assign_standards(self, df):
+        """Assign standards using the same instrument history as database staging."""
+        instruments = df['time'].map(self.instrument_for_time)
+        df['serial_num'] = 'unknown'
+        df['standard_num'] = 0
+        for inst_num in instruments.unique():
+            standards = self.prs_standards(inst_num)
+            mask = instruments == inst_num
+            names = df.loc[mask, 'standard']
+            df.loc[mask, 'serial_num'] = names.map({k: v[1] for k, v in standards.items()}).fillna('unknown')
+            df.loc[mask, 'standard_num'] = names.map({k: v[0] for k, v in standards.items()}).fillna(0)
+
     def load_pfp_logs(self):
         """ The pfp logs have pfp manifold pressures. The date and time in these files
             match the gcwerks exported integration date and times. 
@@ -291,12 +297,7 @@ class PRS_db(pr1_export.PRS_base):
             anum = 0
             sid = row.sample_ID if not pd.isnull(row.sample_ID) else ''
             
-            analysis_dt = pd.to_datetime(row.time)
-            
-            inst_num = self.instrument_history[0][1]
-            for start_date, i_num in self.instrument_history:
-                if analysis_dt >= start_date:
-                    inst_num = i_num
+            inst_num = self.instrument_for_time(row.time)
 
             p0 = (
                 anum, row.time, inst_num, sid, row.site_num, row.type, row.port,

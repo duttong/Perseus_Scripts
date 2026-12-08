@@ -42,12 +42,39 @@ class PRS_base:
         site_dict = dict(zip(df['code'], df['num']))
         return site_dict
 
-    def prs_standards(self):
-        """Returns a dictionary of standards files and a key used in the HATS db."""
-        sql = "SELECT num, serial_number, std_ID FROM hats.standards"
+    def prs_standards(self, inst_num=None):
+        """Return std_ID -> [num, serial_number], resolving shared IDs by instrument.
+
+        Globally unique IDs remain available because older standards are shared
+        between PR1 and PR2. Ambiguous IDs must have one instrument match.
+        """
+        if inst_num is None:
+            inst_num = self.inst_num
+        sql = "SELECT num, serial_number, std_ID, inst_num FROM hats.standards"
         df = pd.DataFrame(self.db.doquery(sql))
-        standards_dict = df.set_index('std_ID')[['num', 'serial_number']].T.to_dict('list')
+        standards_dict = {}
+        if df.empty:
+            return standards_dict
+        for std_id, rows in df.groupby('std_ID', dropna=False):
+            if len(rows) > 1:
+                rows = rows.loc[pd.to_numeric(rows['inst_num'], errors='coerce') == inst_num]
+                if len(rows) != 1:
+                    raise ValueError(
+                        f'Ambiguous standard {std_id!r} for instrument {inst_num}: '
+                        f'expected one matching row, found {len(rows)}'
+                    )
+            row = rows.iloc[0]
+            standards_dict[std_id] = [row['num'], row['serial_number']]
         return standards_dict
+
+    def instrument_for_time(self, when):
+        """Select the HATS instrument using the PRS instrument history."""
+        when = pd.to_datetime(when)
+        inst_num = self.instrument_history[0][1]
+        for start_date, i_num in self.instrument_history:
+            if when >= start_date:
+                inst_num = i_num
+        return inst_num
 
     def prs_analytes(self):
         """Returns a dictionary of PRS analytes and parameter numbers."""
