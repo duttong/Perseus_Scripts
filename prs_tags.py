@@ -300,7 +300,7 @@ def usual_spans(db, inst_num, before, pnums, years=1):
 
 
 def new_segment(db, anums, flag=None, default='S1'):
-    """Start a new sensitivity segment at the analyses on every compound they measured, as PRS does at an instrument
+    """Start a new smoothing segment at the analyses on every compound they measured, as PRS does at an instrument
     event: flag ('S0' for a break, or any S flag) on all of them, or flag None = each compound's usual span
     (usual_spans before the earliest analysis; default for a compound with none).  Any other S tag on those points
     is replaced (apply_tag).  Returns {flag: [pnums]}."""
