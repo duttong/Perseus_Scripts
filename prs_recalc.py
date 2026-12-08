@@ -19,12 +19,21 @@ Steps, per instrument, as recalc_v6 and the daily recalc_v6_auto.m:
      smoothing changed (mf_period), so they do not keep mole fractions from the old smoothing.  A compound with no
      usable standard is left as it was (DataQC's Recalc stops with an error there).
 
+--recalibrate is DataQC's Recalibrate (Calibrations menu, recalib_v3.m) instead: no smoothing, only
+  CALL hats.callProcForPeriod('prs_update_std_mole_fractions', start, end, pnum, 1, inst), which writes
+  hats.mole_fractions.C_reported = hats.relative_ratio.RL_reported (stored by the last recalc) x the current scale
+  assignment of the analysis's standard tank (coef0 + coef1 (t - tzero) + coef2 (t - tzero)^2), every sample type.
+  For a changed tank value; seconds a month.  Tags, pair differences and hats.calibrations are left as they are
+  (as DataQC).  RL_reported has 4 decimals, so values with an unchanged assignment move by up to 5e-5 x the
+  assignment (0.005% at a ratio of 1).  Without -i it reports, per compound, how many values would change.
+
 Without -i nothing is written: the standards are fetched read only (prs_lowess.fetch_standards) and the report
 shows what step 2 would change in hats.interp_std_response and which S tags step 3 would change.
 
     prs_recalc.py                       both instruments, the start of last month to now (the daily window)
     prs_recalc.py --inst 238 -p 29 -s 2611 -e 2612 -i
     prs_recalc.py --inst 58 --year 2019 --quick -i
+    prs_recalc.py --recalibrate --inst 238 -p 37 -s 2611 -e 2612 [-i]
 
 While it writes it holds the MySQL lock hats.prs_recalc (GET_LOCK: one PRS recalc at a time across hosts, the
 lds web page's Recalc now on omi and the Load page's jobs on catsdata), and, run from the command line, the 'pr1'
@@ -245,6 +254,64 @@ def recalc(db, inst_num, start, end, pnum=-1, quick=False, insert=False, log=pri
     return data, downgrades
 
 
+# What prs_update_std_mole_fractions would write, compared with what is stored, per compound (its joins, read only).
+RECALIB_REPORT_SQL = """
+SELECT x.parameter_num, COUNT(*) AS n_values, SUM(x.new IS NULL) AS no_assignment,
+       SUM(x.new IS NOT NULL AND (x.old IS NULL OR ROUND(x.new, 4) <> x.old)) AS changed,
+       AVG(CASE WHEN x.old > 0 AND x.new > 0 THEN ABS(x.new / x.old - 1) END) AS mean_rel,
+       MAX(CASE WHEN x.old > 0 AND x.new > 0 THEN ABS(x.new / x.old - 1) END) AS max_rel
+FROM (SELECT cr.parameter_num, mf.C_reported AS old,
+             CASE WHEN s.serial_number IS NULL THEN NULL
+                  WHEN cr.RL_reported IS NULL OR cr.RL_reported = -999.999 THEN -999.999
+                  WHEN s.tzero = 0 THEN cr.RL_reported * s.coef0
+                  ELSE cr.RL_reported * (s.coef0 + s.coef1 * (tmp.f_dt2dec(a.analysis_datetime) - s.tzero)
+                                         + s.coef2 * POW(tmp.f_dt2dec(a.analysis_datetime) - s.tzero, 2)) END AS new
+      FROM hats.relative_ratio cr
+      JOIN hats.analysis a ON a.num = cr.analysis_num
+      LEFT JOIN hats.scale_assignments_view s ON s.serial_number = a.std_serial_num AND s.parameter_num = cr.parameter_num
+           AND s.current_assignment = 1 AND s.current_scale = 1 AND a.analysis_datetime >= s.start_date
+           AND a.analysis_datetime < CASE WHEN s.end_date < '9999-12-31' THEN DATE_ADD(s.end_date, INTERVAL 1 DAY)
+                                          ELSE s.end_date END
+      LEFT JOIN hats.mole_fractions mf ON mf.analysis_num = cr.analysis_num AND mf.parameter_num = cr.parameter_num
+      WHERE a.inst_num = %s AND a.analysis_datetime >= %s AND a.analysis_datetime < %s {pnum}) x
+GROUP BY x.parameter_num ORDER BY x.parameter_num"""
+
+
+def recalibrate(db, inst_num, start, end, pnum=-1, insert=False, log=print):
+    """DataQC's Recalibrate for one instrument: mole fractions from the stored relative ratios and the current tank
+    assignments.  insert: write (the caller holds the hats.prs_recalc lock); else the report (a DataFrame)."""
+    t0 = time.time()
+    s, e = _sql_time(start), _sql_time(end)
+    log(f'{INSTS.get(inst_num, inst_num)} (inst {inst_num}) recalibrate {s} to {e}, pnum {pnum if pnum != -1 else "all"}'
+        + ('' if insert else ' (report only, nothing written)'))
+    if insert:
+        call_result(db, "CALL hats.callProcForPeriod('prs_update_std_mole_fractions', %s, %s, %s, 1, %s)",
+                    [s, e, int(pnum), int(inst_num)])
+        log(f'  prs_update_std_mole_fractions done ({time.time() - t0:.0f} s)')
+        return None
+    rows = db.doquery(RECALIB_REPORT_SQL.format(pnum='AND cr.parameter_num = %s' if pnum != -1 else ''),
+                      [int(inst_num), s, e] + ([int(pnum)] if pnum != -1 else [])) or []
+    rep = pd.DataFrame(rows, columns=['parameter_num', 'n_values', 'no_assignment', 'changed', 'mean_rel', 'max_rel'])
+    for c in ('n_values', 'no_assignment', 'changed'):
+        rep[c] = pd.to_numeric(rep[c]).fillna(0).astype(int)
+    for c in ('mean_rel', 'max_rel'):
+        rep[c] = pd.to_numeric(rep[c])
+    log(f'  report ({time.time() - t0:.0f} s)')
+    return rep
+
+
+def recalibrate_period(db, start, end, pnum=-1, insts=None, wait=0, log=print):
+    """recalibrate(..., insert=True) for each instrument with data in the period (or insts), under the hats.prs_recalc
+    lock.  Raises Busy when another recalc keeps it longer than wait seconds."""
+    if not db_lock(db, wait):
+        raise Busy('another PRS recalc is running (a Load page job or Recalc now); try again shortly')
+    try:
+        for inst in insts or instruments_in(db, start, end):
+            recalibrate(db, inst, start, end, pnum, insert=True, log=log)
+    finally:
+        db_unlock(db)
+
+
 def main():
     import logos_dates
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -253,6 +320,9 @@ def main():
     p.add_argument('-p', '--pnum', type=int, default=-1, help='parameter_num (default all)')
     p.add_argument('--quick', action='store_true',
                    help="re-bracket only flagged blanks/standards (DataQC's quick mode; default: all, as the daily run)")
+    p.add_argument('--recalibrate', action='store_true',
+                   help="DataQC's Recalibrate: mole fractions from the stored relative ratios x the current tank "
+                        "assignments, no smoothing")
     p.add_argument('-i', '--insert', action='store_true', help='write to the database (default: report only)')
     p.add_argument('-v', '--verbose', action='store_true', help='report every compound, not only those that change')
     p.add_argument('--no-lock', action='store_true', help="don't take the 'pr1' lock (the caller holds it: prs_ingest.py)")
@@ -270,6 +340,23 @@ def main():
         import logos_lock
         lock = logos_lock.acquire('pr1')
     try:
+        if a.recalibrate:
+            if a.insert:
+                recalibrate_period(db, start, end, a.pnum, insts, wait=3600)
+                return
+            for inst in insts:
+                rep = recalibrate(db, inst, start, end, a.pnum)
+                names = {int(r['param_num']): r['display_name'] for r in db.doquery(
+                    'SELECT param_num, display_name FROM hats.analyte_list WHERE inst_num = %s', [inst]) or []}
+                rep.insert(1, 'analyte', rep.parameter_num.map(names))
+                show = rep if a.verbose else rep[rep.changed > 0]
+                pd.set_option('display.width', 200)
+                pd.set_option('display.max_rows', 500)
+                if not show.empty:
+                    print(show.to_string(index=False))
+                print(f'  {int(rep.changed.sum())} of {int(rep.n_values.sum())} values would change; '
+                      f'{int(rep.no_assignment.sum())} have no current assignment for their standard (left as they are)')
+            return
         if a.insert:
             recalc_period(db, start, end, a.pnum, insts, a.quick, wait=3600)
             return
